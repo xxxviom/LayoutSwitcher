@@ -45,6 +45,8 @@ jobs:
           & "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe" "/DAppVersion=$ver" installer.iss
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           Get-Item dist\LayoutSwitcher-Setup.exe | Format-List Name, Length
+          $hash = (Get-FileHash dist\LayoutSwitcher-Setup.exe -Algorithm SHA256).Hash.ToLower()
+          Set-Content -Path dist\LayoutSwitcher-Setup.exe.sha256 -Value "$hash  LayoutSwitcher-Setup.exe" -Encoding ascii
 
       - uses: actions/upload-artifact@v4
         with:
@@ -55,5 +57,37 @@ jobs:
         if: github.ref_type == 'tag'
         uses: softprops/action-gh-release@v2
         with:
-          files: dist/LayoutSwitcher-Setup.exe
+          files: |
+            dist/LayoutSwitcher-Setup.exe
+            dist/LayoutSwitcher-Setup.exe.sha256
           generate_release_notes: true
+
+  linux:
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Зібрати архів для Linux
+        run: |
+          ver="0.0.0-dev"
+          if [ "${{ github.ref_type }}" = "tag" ]; then ver="${GITHUB_REF_NAME#v}"; fi
+          d=build/LayoutSwitcher-linux
+          mkdir -p "$d" dist
+          cp linux/{linux_switcher.py,control.py,tray.py,install_cachyos.sh,README.md} layout_switcher.py updater.py fetch_data.py "$d/"
+          echo "VERSION = \"$ver\"" > "$d/_version.py"
+          tar -C build -czf dist/LayoutSwitcher-linux.tar.gz LayoutSwitcher-linux
+          (cd dist && sha256sum LayoutSwitcher-linux.tar.gz > LayoutSwitcher-linux.tar.gz.sha256)
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: LayoutSwitcher-linux
+          path: dist/LayoutSwitcher-linux.tar.gz
+
+      - name: Додати в реліз
+        if: github.ref_type == 'tag'
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            dist/LayoutSwitcher-linux.tar.gz
+            dist/LayoutSwitcher-linux.tar.gz.sha256

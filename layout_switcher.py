@@ -612,7 +612,7 @@ SET_KEY = r"Software\LayoutSwitcher"
 
 
 def load_settings():
-    for name, attr in (("Flag", "flag"), ("Learn", "learn"), ("Fly", "fly"), ("AutoUpdate", "autoupdate")):
+    for name, attr in (("Flag", "flag"), ("Learn", "learn"), ("Fly", "fly"), ("AutoUpdate", "autoupdate"), ("Fix", "fix")):
         try:
             with winreg.OpenKey(winreg.HKEY_CURRENT_USER, SET_KEY) as k:
                 setattr(S, attr, bool(winreg.QueryValueEx(k, name)[0]))
@@ -1440,11 +1440,98 @@ def decide(keys, auto):
     return tgt, lead, trail, core
 
 
+# ───────────────────────────── Автовиправлення ──────────────────────────
+# Очепятки (одна помилка) та пропущений пробіл. Типово вимкнене.
+FIX_MIN = 5                   # коротші слова не чіпаємо: забагато схожих
+FIX_RANK = 30000              # виправляємо лише на досить часте слово
+FIX_PART_RANK, FIX_SHORT_PART_RANK = 20000, 1500    # для частин розділеного слова (коротких, до 3 літер)
+FIX_ROWS = {"en": ("qwertyuiop", "asdfghjkl", "zxcvbnm"),
+            "uk": ("йцукенгшщзхї", "фівапролджє", "ячсмитьбю"),
+            "ru": ("йцукенгшщзхъ", "фывапролджэ", "ячсмитьбю")}
+
+
+def _neighbours(lang):
+    """Літера → сусідні клавіші (ряди зсунуті один відносно одного)."""
+    rows, out = FIX_ROWS[lang], {}
+    for r, row in enumerate(rows):
+        for c, ch in enumerate(row):
+            near = set(row[max(0, c - 1):c] + row[c + 1:c + 2])
+            if r:
+                near |= set(rows[r - 1][c:c + 2])
+            if r + 1 < len(rows):
+                near |= set(rows[r + 1][max(0, c - 1):c + 1])
+            out[ch] = near
+    return out
+
+
+FIX_NEAR = {lang: _neighbours(lang) for lang in FIX_ROWS}
+
+
+def _known(lang, word, limit):
+    """Слово є у частотному списку (не далі limit) і словники не заперечують."""
+    rank = WORDS[lang].get(word)
+    return rank is not None and rank < limit and dict_valid(lang, word) is not False
+
+
+def fix_candidates(lang, word):
+    """Усі правдоподібні виправлення слова."""
+    letters = "".join(sorted(FIX_NEAR[lang]))
+    edits = set()
+    for i in range(len(word) + 1):
+        head, tail = word[:i], word[i:]
+        edits.update(head + c + tail for c in letters)                    # пропущена літера
+        if not tail:
+            continue
+        edits.add(head + tail[1:])                                        # зайва літера
+        edits.update(head + c + tail[1:] for c in FIX_NEAR[lang].get(tail[0], ()))   # сусідня клавіша
+        if len(tail) > 1:
+            edits.add(head + tail[1] + tail[0] + tail[2:])                # переставлені літери
+    edits.discard(word)
+    found = {w for w in edits if _known(lang, w, FIX_RANK)}
+    for i in range(2, len(word) - 1):                                     # пропущений пробіл
+        parts = word[:i], word[i:]
+        if all(_known(lang, p, FIX_SHORT_PART_RANK if len(p) <= 3 else FIX_PART_RANK)
+               and (len(p) > 3 or p in SHORT[lang]) for p in parts):
+            found.add(" ".join(parts))
+    return found
+
+
+def spell_fix(keys):
+    """(що перед словом, слово, виправлення, що після) або None. Виправляє, лише якщо варіант один."""
+    if not keys or len({k.lang for k in keys}) > 1:
+        return None
+    lang, raw = keys[0].lang, "".join(k.ch for k in keys)
+    start, end = 0, len(raw)
+    while start < end and not raw[start].isalpha():
+        start += 1
+    while end > start and not raw[end - 1].isalpha():
+        end -= 1
+    before, word, after = raw[:start], raw[start:end], raw[end:]
+    # великі літери (імена, абревіатури, CamelCase), цифри, дефіси й апострофи не чіпаємо
+    if len(word) < FIX_MIN or not word.isalpha() or word != word.lower() or any(c.isdigit() for c in raw):
+        return None
+    if any(c in "/@\\._:" for c in before + after[:-1]) or word in TECH or word in LEARNED[lang]:
+        return None
+    if any(c not in FIX_NEAR[lang] and c not in "ёґ'" for c in word):
+        return None
+    # без словника ризик зіпсувати правильну форму слова завеликий
+    if dict_valid(lang, word) is not False or WORDS[lang].get(word, FIX_RANK) < FIX_PART_RANK:
+        return None
+    if any(word in LEARNED[other] or _known(other, word, FIX_RANK) for other in KLID if other != lang):
+        return None
+    found = fix_candidates(lang, word)
+    return (before, word, found.pop(), after) if len(found) == 1 else None
+
+
 def make_plan(keys, tgt, lead, trail, core, sep_in_app, sep_vk, prefix=None):
     """sep_in_app: роздільник уже в програмі (треба стерти); sep_vk: яким роздільником закінчити.
     prefix: (скільки Backspace, новий текст, старий текст) — для попереднього однолітерного слова."""
     n = len(keys)
-    text = "".join(k.ch for k in keys[:lead]) + core + "".join(k.ch for k in keys[n - trail:])
+    def edge(part):
+        # крайні знаки: якщо в новій мові ця клавіша теж дає знак, беремо його («?» на us → «,» на ua)
+        return "".join(c if c and not c.isalnum() else k.ch for k, c in zip(part, convert(part, tgt)))
+
+    text = edge(keys[:lead]) + core + edge(keys[n - trail:])
     if sep_vk == 0x20:
         text += " "
     bs, orig = n + (1 if sep_in_app else 0), "".join(k.ch for k in keys)
@@ -1507,6 +1594,7 @@ class S:
     prev = None                 # (keys, час) попереднього однолітерного слова, якщо його не виправляли
     flag = FLAG_ON_START
     fly = FLY_ON_START
+    fix = False                 # автовиправлення очепяток і пропущених пробілів
     fly_min = FLY_MIN_START
     autoupdate = False          # вимкнено, доки користувач сам не ввімкне
     fly_done = False            # у цьому слові «на льоту» вже виправляли (більше не чіпаємо до кінця слова)
@@ -1808,6 +1896,7 @@ HELP_ADD_WORDS = """ЯК ПРАВИЛЬНО ДОДАВАТИ ВИНЯТКИ Й �
 
   • Програма пропустила слово: натисніть Pause. Слово конвертується й запам'ятається, якщо схоже на справжнє.
   • Програма хибно виправила слово: натисніть Pause протягом 8 секунд. Корекція скасується, а початкове слово запишеться як правильне.
+  • «Автовиправлення» (типово вимкнене) виправляє одну очепятку або пропущений пробіл у словах від 5 малих літер, лише коли варіант один.
   • Слова, яких немає у словниках, але які ви тричі набрали правильно, потрапляють у learned.txt самі (якщо ввімкнено «Самонавчання»).
 
 
@@ -1866,6 +1955,7 @@ def show_menu(hwnd):
     user32.AppendMenuW(menu, 0x8 if S.learn else 0, 5, "Самонавчання")
     user32.AppendMenuW(menu, 0x8 if S.flag else 0, 9, "Прапор мови в треї")
     user32.AppendMenuW(menu, 0x8 if S.fly else 0, 10, "Виправляти на льоту")
+    user32.AppendMenuW(menu, 0x8 if S.fix else 0, 21, "Автовиправлення (очепятки, пропущений пробіл)")
     fly = user32.CreatePopupMenu()
     for n, label in ((3, "3 літери"), (4, "4 літери"), (5, "5 літер")):
         user32.AppendMenuW(fly, 0x8 if S.fly_min == n else 0, 10 + n, label)
@@ -1930,6 +2020,9 @@ def show_menu(hwnd):
         save_setting("AutoUpdate", S.autoupdate)
         if S.autoupdate:
             threading.Thread(target=check_updates, args=(False,), daemon=True).start()
+    elif cmd == 21:
+        S.fix = not S.fix
+        save_setting("Fix", S.fix)
     elif cmd == 16:
         threading.Thread(target=learn_from_documents, daemon=True).start()
 
@@ -2067,6 +2160,19 @@ def try_correct(keys, foc, sep_vk):
             S.ctx.append(plan.tgt)
             S.prev = S.last = None
             S.corr = (time.time(), plan, None) if sep_vk == 0x20 else None
+            schedule(plan)
+            return True
+    if S.auto and S.fix and not app_excluded(foc):
+        found = spell_fix(keys)
+        if found:
+            before, word, fixed, after = found
+            orig, lang = before + word + after, keys[0].lang
+            text = before + fixed + after + (" " if sep_vk == 0x20 else "")
+            plan = Plan(len(keys), text, lang, sep_vk, orig, lang, word)
+            dbg("автовиправлення:", repr(orig), "->", repr(plan.text))
+            S.ctx.append(lang)
+            S.prev = S.last = None
+            S.corr = (time.time(), plan, None) if sep_vk == 0x20 else None    # Pause скасує і запам'ятає
             schedule(plan)
             return True
     note_word(keys)
