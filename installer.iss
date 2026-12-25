@@ -47,6 +47,8 @@ Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"; ValueType: 
 
 [Run]
 Filename: "{app}\LayoutSwitcher.exe"; Description: "Запустити LayoutSwitcher"; Flags: nowait postinstall skipifsilent
+; тихе оновлення з самої програми: запускаємо нову версію знову
+Filename: "{app}\LayoutSwitcher.exe"; Flags: nowait; Check: WizardSilent
 
 [UninstallRun]
 Filename: "{cmd}"; Parameters: "/C taskkill /F /IM LayoutSwitcher.exe"; Flags: runhidden; RunOnceId: "KillLS"

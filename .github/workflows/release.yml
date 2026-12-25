@@ -24,6 +24,12 @@ jobs:
       - name: Завантажити словники й списки слів
         run: python fetch_data.py
 
+      - name: Записати версію
+        shell: pwsh
+        run: |
+          $ver = if ("${{ github.ref_type }}" -eq "tag") { "${{ github.ref_name }}".TrimStart("v") } else { "0.0.0-dev" }
+          Set-Content -Path _version.py -Value "VERSION = `"$ver`"" -Encoding utf8
+
       - name: Зібрати LayoutSwitcher.exe
         run: |
           python -m pip install --upgrade pyinstaller

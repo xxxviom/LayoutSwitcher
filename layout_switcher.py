@@ -4,7 +4,7 @@
 LayoutSwitcher — автоперемикач розкладки EN / UK / RU для Windows 10/11.
 
 Приватність і «без бекдорів» (код один файл, його можна прочитати):
-  * лише стандартна бібліотека Python; жодних імпортів socket/urllib/http, жодних мережевих викликів;
+  * лише стандартна бібліотека Python; жодних імпортів socket/urllib/http, мережа використовується лише для оновлень (окремий updater.py);
   * словники беруться локально: перевірка правопису самої Windows (offline), словники Hunspell та
     файли words_*.txt поруч зі скриптом (за бажанням), ваші вивчені слова. n-грамна модель, пошук слів
     з опечатками й контекст речення рахуються в пам'яті;
@@ -82,6 +82,11 @@ SPELL_SLOW = 0.08            # якщо один виклик правопису
 MIN_SHORT = 2                # найкоротше слово, яке ми розглядаємо (1 літеру не чіпаємо)
 MIN_LETTERS = 4              # від такої довжини працюють моделі й перевірка правопису
 SHORT_RANK = 2000            # слова з 2–3 літер зі словника беремо лише з топ-N за частотою
+SHORT_TGT_RANK = 5000        # 2–3 літери: у нову мову перемикаємо, якщо слово є в топ-N, а поточний набір — ні
+STRIP_PENALTY = 0.2          # штраф за відкинутий «розділовий знак»: ціле слово («это») важливіше за «'то»
+TECH = set("""ls cd rm cp mv js ts py sh db ui ux vs pc ip tv id os ai gb mb kb tb hz cpu gpu ram ssd hdd usb
+lan wan vpn dns ssh ftp tcp udp api url css sql xml git npm pip apt sudo cmd exe dll pdf png jpg zip iso
+dev env var int str def src bin etc usr lib opt tmp log cfg ini gui cli sdk ide""".split())
 PREFERRED = "uk"             # кирилична мова за замовчуванням у разі нічиєї uk/ru
 CUR_MAX, ALT_MIN, MARGIN = 0.25, 0.55, 0.30   # пороги впевненості
 IDLE_RESET = 8.0             # секунд бездіяльності, після яких слово скидається
@@ -460,6 +465,10 @@ def excluded(exe):
 
 def app_excluded(hwnd):
     """Чи у чорному списку програма вікна hwnd (ім'я exe кешується на 2 с)."""
+    pid = wt.DWORD()
+    user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+    if pid.value == os.getpid():
+        return True                  # власні вікна (зокрема «Додати слова»): не виправляти набране в них
     now = time.time()
     if _exe_cache["hwnd"] != hwnd or now - _exe_cache["t"] > 2.0:
         _exe_cache.update(hwnd=hwnd, t=now, exe=exe_of(hwnd))
@@ -603,7 +612,7 @@ SET_KEY = r"Software\LayoutSwitcher"
 
 
 def load_settings():
-    for name, attr in (("Flag", "flag"), ("Learn", "learn"), ("Fly", "fly")):
+    for name, attr in (("Flag", "flag"), ("Learn", "learn"), ("Fly", "fly"), ("AutoUpdate", "autoupdate")):
         try:
             with winreg.OpenKey(winreg.HKEY_CURRENT_USER, SET_KEY) as k:
                 setattr(S, attr, bool(winreg.QueryValueEx(k, name)[0]))
@@ -645,20 +654,90 @@ def _pick_learn_path():
     return None
 
 
-def load_learned():
-    global LEARN_PATH
-    LEARN_PATH = _pick_learn_path()
+LEARN_MTIME = [0.0]
+
+
+def parse_words(text, lang=None):
+    """Розбирає введене вручну: слова через пробіл, кому чи з нового рядка.
+    Повертає ([(мова, слово)], [те, що не вдалося прийняти]). lang=None — визначити за літерами."""
+    good, bad = [], []
+    for token in re.split(r"[\s,;]+", text.strip()):
+        if not token:
+            continue
+        w = "".join(c for c in token.lower() if c not in "'’ʼ-")
+        cyr = any("а" <= c <= "я" or c in "іїєґё" for c in w)
+        lat = any("a" <= c <= "z" for c in w)
+        target = lang
+        if target is None:
+            if lat and not cyr:
+                target = "en"
+            elif any(c in UK_ONLY for c in w):
+                target = "uk"
+            elif any(c in RU_ONLY for c in w):
+                target = "ru"
+        wrong_script = (target == "en" and cyr) or (target in ("uk", "ru") and lat)
+        if wrong_script or not (cyr or lat) or not w.isalpha() or not 2 <= len(w) <= 32:
+            bad.append(token)
+        else:
+            # кириличне слово без «іїєґ»/«ыэъё» однаково годиться обом мовам
+            good.extend((t, w) for t in ((target,) if target else ("uk", "ru")))
+    return good, bad
+
+
+def add_words(pairs):
+    """Додає слова, які користувач вписав сам. Повертає кількість нових."""
+    new = []
+    for lang, w in pairs:
+        if w not in LEARNED[lang]:
+            LEARNED[lang][w] = 1
+            _add_prefixes(PFX[lang], w)
+            new.append((lang, w))
+    if new and LEARN_PATH:
+        with LEARN_LOCK:
+            try:
+                head = ""
+                if os.path.getsize(LEARN_PATH):
+                    with open(LEARN_PATH, "rb") as f:
+                        f.seek(-1, os.SEEK_END)
+                        head = "" if f.read(1) == b"\n" else "\n"      # файл могли редагувати вручну
+                with open(LEARN_PATH, "a", encoding="utf-8") as f:
+                    f.write(head + "".join(f"{lang}\t{w}\n" for lang, w in new))
+            except OSError:
+                pass
+    return len(new)
+
+
+def reload_learned_if_changed():
+    """learned.txt відредагували (або стерли рядки) — перечитуємо без перезапуску."""
     if not LEARN_PATH:
         return
     try:
-        with open(LEARN_PATH, encoding="utf-8-sig") as f:
-            for line in f:
-                lang, _, word = line.rstrip("\n").partition("\t")
-                if lang in LEARNED and word:
-                    LEARNED[lang][word.lower()] = 1
-                    _add_prefixes(PFX[lang], word.lower())
+        mtime = os.path.getmtime(LEARN_PATH)
     except OSError:
-        pass
+        return
+    if mtime == LEARN_MTIME[0]:
+        return
+    fresh = {lang: {} for lang in KLID}
+    try:
+        with LEARN_LOCK, open(LEARN_PATH, encoding="utf-8-sig", errors="replace") as f:
+            for line in f:
+                parts = line.split()                 # приймаємо і Tab, і пробіли
+                if len(parts) == 2 and parts[0] in fresh:
+                    fresh[parts[0]][parts[1].lower()] = 1
+    except OSError:
+        return
+    LEARN_MTIME[0] = mtime
+    for lang in KLID:
+        LEARNED[lang] = fresh[lang]
+        for w in fresh[lang]:
+            if w[:6] not in PFX[lang]:
+                _add_prefixes(PFX[lang], w)
+
+
+def load_learned():
+    global LEARN_PATH
+    LEARN_PATH = _pick_learn_path()
+    reload_learned_if_changed()
 
 
 def learned_total():
@@ -675,10 +754,10 @@ def _persist(lang, word):
                 pass
 
 
-def learn(lang, word):
+def learn(lang, word, min_len=3):
     """Запам'ятати слово як правильне для мови (з файлом learned.txt)."""
     word = word.lower()
-    if not (3 <= len(word) <= 24) or not word.isalpha() or word in LEARNED[lang] or learned_total() >= LEARN_MAX:
+    if not (min_len <= len(word) <= 24) or not word.isalpha() or word in LEARNED[lang] or learned_total() >= LEARN_MAX:
         return
     LEARNED[lang][word] = 1
     _add_prefixes(PFX[lang], word)
@@ -1114,6 +1193,46 @@ def msgbox(text, title="LayoutSwitcher"):
     user32.MessageBoxW(None, text, title, 0x40 | 0x10000 | 0x40000)
 
 
+def add_words_dialog():
+    """Вікно «Додати слова»: слова стають «правильними» для своєї мови."""
+    try:
+        import tkinter as tk
+        root = tk.Tk()
+    except Exception:
+        msgbox("Не вдалося відкрити вікно (немає tkinter). Додайте слова у learned.txt.")
+        return
+    root.title("LayoutSwitcher: додати слова")
+    root.resizable(False, False)
+    root.attributes("-topmost", True)
+    tk.Label(root, justify="left", text="Слова через пробіл, кому або кожне з нового рядка.\n"
+             "Їх не буде виправлено, а набрані не в тій розкладці — перемкнуться.").pack(padx=12, pady=(10, 4))
+    box = tk.Text(root, width=46, height=6)
+    box.pack(padx=12)
+    choice = tk.StringVar(value="auto")
+    row = tk.Frame(root)
+    row.pack(pady=6)
+    for value, label in (("auto", "Визначити"), ("uk", "Українська"), ("ru", "Русский"), ("en", "English")):
+        tk.Radiobutton(row, text=label, value=value, variable=choice).pack(side="left")
+    status = tk.Label(root, text="", wraplength=380)
+    status.pack(padx=12)
+
+    def submit(_event=None):
+        lang = None if choice.get() == "auto" else choice.get()
+        good, bad = parse_words(box.get("1.0", "end"), lang)
+        added = add_words(good)
+        box.delete("1.0", "end")
+        box.insert("1.0", " ".join(bad))              # незрозумілі лишаємо для виправлення
+        msg = f"Додано нових: {added}, уже були: {len(good) - added}."
+        if bad:
+            msg += " Не прийнято (цифри, змішані літери або інша мова): " + ", ".join(bad[:8])
+        status.config(text=msg)
+
+    tk.Button(root, text="Додати (Ctrl+Enter)", command=submit).pack(pady=(4, 10))
+    root.bind("<Control-Return>", submit)
+    box.focus_force()
+    root.mainloop()
+
+
 def pick_folder():
     """Вікно вибору папки. '' — скасовано; None — вікно недоступне (немає tkinter)."""
     try:
@@ -1148,7 +1267,7 @@ def learn_from_documents():
     msgbox(f"Проскановано файлів: {nfiles}.\n"
            f"Нових слів: українських {added.get('uk', 0)}, російських {added.get('ru', 0)}, "
            f"англійських {added.get('en', 0)}.\n\n"
-           f"Слова записано у {LEARN_PATH or 'learned.txt'}. Помилкові видаліть звідти й перезапустіть програму.")
+           f"Слова записано у {LEARN_PATH or 'learned.txt'}. Помилкові просто видаліть звідти.")
 
 
 # ───────────────────────────── Оцінка слова ─────────────────────────────
@@ -1245,11 +1364,48 @@ def pick(cands):
     return max(cands, key=lambda l: cands[l][0] + (0.1 if l == S.cyr else 0.0))
 
 
+def rank_of(core, lang):
+    return WORDS[lang].get("".join(c for c in core.lower() if c not in "'’ʼ-"))
+
+
+def adjust(cur, res, raw):
+    """Уточнює оцінки: знає, що саме порівнюється (чого не видно для окремого слова)."""
+    out = {}
+    low = raw.lower()
+    for lang, v in res.items():
+        if not v:
+            out[lang] = v
+            continue
+        s, lead, trail, core = v
+        if lang != cur and s < 1.0 and MIN_SHORT <= len(core) < MIN_LETTERS:
+            # «тип», «рак», «fed»: не топ-2000, але поточний набір словом не є
+            r = rank_of(core, lang)
+            if r is not None and r < SHORT_TGT_RANK and low not in WORDS[cur] and low not in TECH:
+                s = 1.0
+        out[lang] = (s - STRIP_PENALTY * (lead + trail), lead, trail, core)
+    return out
+
+
+def rare_in_current(cur, core, tgt_core, tgt):
+    """Поточний набір відомий лише «довгим хвостом» списку (там багато сміття), а в новій мові це часте слово."""
+    low = core.lower()
+    if len(low) < MIN_LETTERS or low in LEARNED[cur] or low in WORDS[cur] or dict_valid(cur, low) is True:
+        return False
+    r = rank_of(tgt_core, tgt)
+    return r is not None and r < SHORT_TGT_RANK
+
+
 def decide(keys, auto):
     """(мова, lead, trail, ядро) або None, якщо виправляти не треба."""
     if not keys or len({k.lang for k in keys}) > 1:
         return None
     cur, res = analyse(keys)
+    raw = "".join(k.ch for k in keys)
+    if auto:
+        bare = raw.lower().strip(".,;:!?()[]\"")
+        if cur == "en" and (bare in TECH or (len(bare) == 1 and bare in ONE["en"])):
+            return None    # ls, db, vs, «a,»: не чіпаємо
+    res = adjust(cur, res, raw)
     cands = {l: v for l, v in res.items() if l != cur and v}
     if auto:
         if not cands:
@@ -1264,6 +1420,9 @@ def decide(keys, auto):
             return None    # схоже на CamelCase/ідентифікатор
         if len(cur_core) < MIN_LETTERS and cur_core.isupper():
             return None    # короткі абревіатури (DS, PC, ID) не чіпаємо
+        best = pick(cands)
+        if rare_in_current(cur, cur_core, cands[best][3], best):
+            cs = min(cs, 0.2)
         cs = min(1.0, cs + ctx_bonus(cur))                     # контекст речення
         cands = {l: (v[0] + ctx_bonus(l),) + tuple(v[1:]) for l, v in cands.items()}   # без стелі: бонус має різнити 1.0 і 1.0
         tgt = pick(cands)
@@ -1349,6 +1508,7 @@ class S:
     flag = FLAG_ON_START
     fly = FLY_ON_START
     fly_min = FLY_MIN_START
+    autoupdate = False          # вимкнено, доки користувач сам не ввімкне
     fly_done = False            # у цьому слові «на льоту» вже виправляли (більше не чіпаємо до кінця слова)
     lang = None                 # поточна мова розкладки у вікні з фокусом (для прапора)
     ctx = deque(maxlen=6)       # мови останніх слів поточного речення (контекст)
@@ -1444,6 +1604,37 @@ def toggle_auto():
     S.auto = not S.auto
     tray_refresh()
     threading.Thread(target=winsound.Beep, args=(900 if S.auto else 500, 120), daemon=True).start()
+
+
+# ───────────────────────────── Оновлення ────────────────────────────────
+# Мережевий код лежить окремо в updater.py і запускається лише з пункту меню
+# або якщо ви самі ввімкнули «Перевіряти оновлення автоматично».
+def check_updates(manual):
+    try:
+        import updater
+        found = updater.latest()
+        if not found:
+            if manual:
+                msgbox(f"У вас остання версія ({updater.VERSION}).")
+            return
+        ask = (f"Доступна версія {found['version']} (у вас {updater.VERSION}).\n\n"
+               "Завантажити й установити? Програма закриється на кілька секунд.")
+        if user32.MessageBoxW(None, ask, "LayoutSwitcher: оновлення", 0x4 | 0x20 | 0x10000 | 0x40000) != 6:
+            return
+        updater.install(found, silent=FROZEN)
+        quit_app()
+    except Exception as e:
+        dbg("оновлення:", e)
+        if manual:
+            msgbox(f"Не вдалося перевірити або встановити оновлення: {e}")
+
+
+def update_loop():
+    time.sleep(60)
+    while True:
+        if S.autoupdate:
+            check_updates(False)
+        time.sleep(24 * 3600)
 
 
 # ───────────────────────────── Трей ─────────────────────────────────────
@@ -1608,7 +1799,8 @@ HELP_ADD_WORDS = """ЯК ПРАВИЛЬНО ДОДАВАТИ ВИНЯТКИ Й �
         ru\tмессенджер
 
   • Слово з такого запису вважається правильним для цієї мови. Воно не перетвориться, коли ви набираєте його в тій самій розкладці. А якщо ви набрали його не в тій розкладці, програма перемкне його саме на цю мову. Це працює і для слів із 2–3 літер.
-  • Після ручного редагування перезапустіть програму: цей файл читається лише при старті. Зберігайте файл у UTF-8.
+  • Простіше: меню трея → «Додати слова…». Мова визначається за літерами.
+  • Зміни у файлі підхоплюються самі, перезапуск не потрібен. Зберігайте файл у UTF-8.
   • Видалити слово: видаліть рядок. Стерти все: пункт меню «Забути всі вивчені слова».
 
 
@@ -1645,7 +1837,7 @@ HELP_DICTS = """СЛОВНИКИ, МОДЕЛІ ТА НАВЧАННЯ З ДОКУ
   • Меню трея → «Навчити зі своїх документів…» → оберіть папку.
   • Програма прочитає файли .txt, .md, .csv, .html, .rtf, .docx, .odt, .fb2 (PDF не читається), порахує слова й занесе у learned.txt ті, яких немає у словниках і які трапились щонайменше двічі.
   • Усе відбувається на вашому комп'ютері, нічого нікуди не надсилається. Не обирайте папки з паролями чи конфіденційними записами.
-  • Помилкові слова видаліть із learned.txt («Відкрити вивчені слова…») і перезапустіть програму.
+  • Помилкові слова видаліть із learned.txt («Відкрити вивчені слова…»): зміни підхопляться самі.
   • За один запуск: до 5000 файлів, 400 МБ, 3 хвилини, 20000 нових слів.
 """
 
@@ -1680,11 +1872,14 @@ def show_menu(hwnd):
     user32.AppendMenuW(menu, 0x10, fly, "Поріг для режиму «на льоту»")
     user32.AppendMenuW(menu, 0x8 if autostart_enabled() else 0, 4, "Запускати разом з Windows")
     user32.AppendMenuW(menu, 0x800, 0, None)
+    user32.AppendMenuW(menu, 0, 18, "Додати слова…")
     user32.AppendMenuW(menu, 0, 6, "Відкрити вивчені слова…")
     user32.AppendMenuW(menu, 0, 16, "Навчити зі своїх документів…")
     user32.AppendMenuW(menu, 0, 7, "Забути всі вивчені слова")
     user32.AppendMenuW(menu, 0, 2, "Редагувати чорний список…")
     user32.AppendMenuW(menu, 0x800, 0, None)
+    user32.AppendMenuW(menu, 0x8 if S.autoupdate else 0, 20, "Перевіряти оновлення автоматично")
+    user32.AppendMenuW(menu, 0, 19, "Перевірити оновлення…")
     sub = user32.CreatePopupMenu()
     user32.AppendMenuW(sub, 0, 8, "Як правильно додавати слова у чорний список або слова в словники")
     user32.AppendMenuW(sub, 0, 17, "Словники, моделі та навчання з документів")
@@ -1726,6 +1921,15 @@ def show_menu(hwnd):
         show_help()
     elif cmd == 17:
         show_help(HELP_DICTS)
+    elif cmd == 18:
+        threading.Thread(target=add_words_dialog, daemon=True).start()
+    elif cmd == 19:
+        threading.Thread(target=check_updates, args=(True,), daemon=True).start()
+    elif cmd == 20:
+        S.autoupdate = not S.autoupdate
+        save_setting("AutoUpdate", S.autoupdate)
+        if S.autoupdate:
+            threading.Thread(target=check_updates, args=(False,), daemon=True).start()
     elif cmd == 16:
         threading.Thread(target=learn_from_documents, daemon=True).start()
 
@@ -1740,6 +1944,7 @@ def wndproc(hwnd, msg, wparam, lparam):
                 show_menu(hwnd)
             return 0
         if msg == 0x113:                         # WM_TIMER: чи змінилась розкладка
+            reload_learned_if_changed()
             if S.flag and poll_lang():
                 tray_update()
             return 0
@@ -1885,7 +2090,7 @@ def on_key(vk, sc, m):
                 p = corr[1]
                 tail = " " if p.sep == 0x20 else ""
                 if p.sep:
-                    maybe_learn(p.orig_lang, p.orig_core)     # не вчимо сміття, лише схоже на слово
+                    learn(p.orig_lang, p.orig_core, 2)        # явне «це було правильно»: вчимо завжди
                 schedule(Plan(len(p.text), p.orig + tail, p.orig_lang, 0x20 if tail else 0, "", "", ""))
                 if corr[2]:                                   # «на льоту»: слово лишається в буфері як було
                     reset()
@@ -2019,6 +2224,7 @@ def main():
         pass
     threading.Thread(target=worker, daemon=True).start()
     threading.Thread(target=build_models, daemon=True).start()
+    threading.Thread(target=update_loop, daemon=True).start()
     hmod = kernel32.GetModuleHandleW(None)
     if not user32.SetWindowsHookExW(WH_KEYBOARD_LL, hook, hmod, 0):
         raise ctypes.WinError(ctypes.get_last_error())
